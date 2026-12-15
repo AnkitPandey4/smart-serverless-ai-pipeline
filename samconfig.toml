@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "smart-doc-pipeline"
+resolve_s3 = true
+s3_prefix = "smart-doc-pipeline"
+region = "us-east-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "DailyBudgetCapUsd=\"1.00\" CheapModelId=\"amazon.nova-micro-v1:0\" SmartModelId=\"amazon.nova-lite-v1:0\" EnableGuardrail=\"false\""
+image_repositories = []
+
+[default.global.parameters]
+region = "us-east-1"
