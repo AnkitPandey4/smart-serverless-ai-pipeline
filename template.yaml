@@ -1,0 +1,300 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Smart Event-Driven Serverless AI Document Pipeline (FinOps + Guardrails + SQS/DLQ)
+
+Parameters:
+  DailyBudgetCapUsd:
+    Type: String
+    Default: "1.00"
+    Description: Real-time daily AI spend fuse limit in USD
+  CheapModelId:
+    Type: String
+    Default: "amazon.nova-micro-v1:0"
+  SmartModelId:
+    Type: String
+    Default: "amazon.nova-lite-v1:0"
+  EnableGuardrail:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Set true once Amazon Bedrock access is active on account
+
+Conditions:
+  CreateGuardrail: !Equals [!Ref EnableGuardrail, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Timeout: 15
+
+Resources:
+  PipelineApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: ["GET", "POST", "OPTIONS"]
+        AllowHeaders: ["Content-Type", "Authorization"]
+
+  RawDocsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireRawUploads30Days
+            Prefix: uploads/
+            Status: Enabled
+            ExpirationInDays: 30
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: ["PUT", "POST", "GET"]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+
+  OutputDocsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOutputs90Days
+            Status: Enabled
+            ExpirationInDays: 90
+
+  DocDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  DocQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DocDLQ.Arn
+        maxReceiveCount: 3
+
+  S3UploadRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref RawDocsBucket
+          object:
+            key:
+              - prefix: uploads/
+      Targets:
+        - Arn: !GetAtt DocQueue.Arn
+          Id: DocQueueTarget
+
+  DocQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref DocQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DocQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt S3UploadRule.Arn
+
+  PipelineTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  DocGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Condition: CreateGuardrail
+    Properties:
+      Name: smart-doc-pii-guardrail
+      Description: Anonymize PII in uploaded documents and summaries
+      BlockedInputMessaging: "Input blocked due to safety policy."
+      BlockedOutputsMessaging: "Output blocked due to safety policy."
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - Type: EMAIL
+            Action: ANONYMIZE
+            InputEnabled: true
+            OutputEnabled: true
+          - Type: PHONE
+            Action: ANONYMIZE
+            InputEnabled: true
+            OutputEnabled: true
+
+  PresignFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/presign/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          RAW_BUCKET: !Ref RawDocsBucket
+          MAX_FILE_BYTES: "10485760"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${RawDocsBucket.Arn}/uploads/*"
+      Events:
+        GetUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PipelineApi
+            Path: /upload-url
+            Method: POST
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/worker/
+      Handler: app.lambda_handler
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          RAW_BUCKET: !Ref RawDocsBucket
+          OUTPUT_BUCKET: !Ref OutputDocsBucket
+          TABLE_NAME: !Ref PipelineTable
+          DAILY_CAP_USD: !Ref DailyBudgetCapUsd
+          CHEAP_MODEL_ID: !Ref CheapModelId
+          SMART_MODEL_ID: !Ref SmartModelId
+          GUARDRAIL_ID: !If [CreateGuardrail, !GetAtt DocGuardrail.GuardrailId, ""]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${RawDocsBucket.Arn}/*"
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${OutputDocsBucket.Arn}/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt PipelineTable.Arn
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:ApplyGuardrail
+              Resource: "*"
+      Events:
+        SQSEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DocQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            ScalingConfig:
+              MaximumConcurrency: 5
+
+  GetSummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/get_summary/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PipelineTable
+          OUTPUT_BUCKET: !Ref OutputDocsBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt PipelineTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${OutputDocsBucket.Arn}/*"
+      Events:
+        GetSummaries:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PipelineApi
+            Path: /summaries
+            Method: GET
+
+  DLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alerts when any document lands in the Dead Letter Queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DocDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${PipelineApi}.execute-api.${AWS::Region}.amazonaws.com"
+  RawBucketName:
+    Value: !Ref RawDocsBucket
+  OutputBucketName:
+    Value: !Ref OutputDocsBucket
+  TableName:
+    Value: !Ref PipelineTable
+  QueueUrl:
+    Value: !Ref DocQueue
+  DLQUrl:
+    Value: !Ref DocDLQ
