@@ -15,58 +15,22 @@ A production-grade, event-driven serverless AI pipeline on AWS designed around *
 
 ```mermaid
 flowchart LR
-    U["Client App"] -->|"1. POST /upload-url"| APIGW["API Gateway HTTP API"]
-    APIGW --> PRE["Presign Lambda (ARM64)"]
-    PRE -->|"2. 60s Pre-signed PUT (<=10 MB)"| U
-    U -->|"3. Direct Upload"| S3IN["S3 Raw Bucket (30d Lifecycle)"]
+    U["Client App"] -->|"1. POST upload-url"| APIGW["API Gateway HTTP API"]
+    APIGW --> PRE["Presign Lambda ARM64"]
+    PRE -->|"2. 60s Pre-signed PUT"| U
+    U -->|"3. Direct Upload"| S3IN["S3 Raw Bucket 30d TTL"]
     S3IN -->|"4. Object Created"| EB["EventBridge Rule"]
     EB --> SQS["SQS Main Queue"]
-    SQS -->|"3 Retries Failed"| DLQ["SQS DLQ + CloudWatch Alarm"]
-    SQS -->|"5. Batched (MaxConcurrency=5)"| WRK["Smart Worker Lambda (ARM64)"]
+    SQS -->|"3 Retries Failed"| DLQ["SQS DLQ + CW Alarm"]
+    SQS -->|"5. Batched Max 5"| WRK["Smart Worker Lambda ARM64"]
 
-    WRK -->|"6. SHA-256 Cache Check"| DDB["DynamoDB (Single-Table + TTL)"]
-    WRK -->|"7. Real-Time Budget Fuse"| DDB
-    WRK -->|"8. PII Scrub + Tiered Router"| LLM["Amazon Bedrock (+ Guardrails)"]
-    LLM -->|"9. Strict JSON (maxTokens=350)"| WRK
-    WRK -->|"10a. Meta + Hash + Spend"| DDB
-    WRK -->|"10b. Gzip Full Output"| S3OUT["S3 Output Bucket (90d Lifecycle)"]
-    APIGW -->|"11. GET /summaries"| GET["GetSummary Lambda"]
-    GET --> DDB
-    GET --> S3OUT
-cat << 'EOF' > README.md
-# Smart Event-Driven Serverless AI Document Pipeline (AWS + FinOps)
-
-![CI Status](https://github.com/AnkitPandey4/smart-serverless-ai-pipeline/actions/workflows/ci.yml/badge.svg)
-![IaC](https://img.shields.io/badge/IaC-AWS%20SAM-FF9900)
-![Runtime](https://img.shields.io/badge/Python-3.12%20(ARM64)-3776AB)
-![FinOps](https://img.shields.io/badge/FinOps-Budget%20Fuse%20%2B%20Hash%20Cache-10B981)
-
-A production-grade, event-driven serverless AI pipeline on AWS designed around **resilience under traffic bursts**, **privacy-first AI execution**, and **active FinOps cost engineering**—deployed end-to-end as Infrastructure as Code (AWS SAM) with automated CI testing.
-
-> **[Launch Interactive 3D Architecture Explorer](https://ankitpandey4.github.io/smart-serverless-ai-pipeline/docs/architecture-3d.html)** *(after enabling GitHub Pages on `main / (root)`)*
-
----
-
-## Architecture Overview
-
-```mermaid
-flowchart LR
-    U["Client App"] -->|"1. POST /upload-url"| APIGW["API Gateway HTTP API"]
-    APIGW --> PRE["Presign Lambda (ARM64)"]
-    PRE -->|"2. 60s Pre-signed PUT (<=10 MB)"| U
-    U -->|"3. Direct Upload"| S3IN["S3 Raw Bucket (30d Lifecycle)"]
-    S3IN -->|"4. Object Created"| EB["EventBridge Rule"]
-    EB --> SQS["SQS Main Queue"]
-    SQS -->|"3 Retries Failed"| DLQ["SQS DLQ + CloudWatch Alarm"]
-    SQS -->|"5. Batched (MaxConcurrency=5)"| WRK["Smart Worker Lambda (ARM64)"]
-
-    WRK -->|"6. SHA-256 Cache Check"| DDB["DynamoDB (Single-Table + TTL)"]
-    WRK -->|"7. Real-Time Budget Fuse"| DDB
-    WRK -->|"8. PII Scrub + Tiered Router"| LLM["Amazon Bedrock (+ Guardrails)"]
-    LLM -->|"9. Strict JSON (maxTokens=350)"| WRK
-    WRK -->|"10a. Meta + Hash + Spend"| DDB
-    WRK -->|"10b. Gzip Full Output"| S3OUT["S3 Output Bucket (90d Lifecycle)"]
-    APIGW -->|"11. GET /summaries"| GET["GetSummary Lambda"]
+    WRK -->|"6. SHA-256 Cache"| DDB["DynamoDB Single-Table"]
+    WRK -->|"7. Budget Fuse"| DDB
+    WRK -->|"8. PII Scrub + Router"| LLM["Amazon Bedrock + Guardrails"]
+    LLM -->|"9. Strict JSON"| WRK
+    WRK -->|"10a. Meta + Spend"| DDB
+    WRK -->|"10b. Gzip Output"| S3OUT["S3 Output Bucket 90d TTL"]
+    APIGW -->|"11. GET summaries"| GET["GetSummary Lambda"]
     GET --> DDB
     GET --> S3OUT
 ```
