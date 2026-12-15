@@ -14,27 +14,28 @@ A production-grade, event-driven serverless AI pipeline on AWS designed around *
 ## Architecture Overview
 
 ```mermaid
-flowchart LR
-    U["Client App"] -->|"1. POST upload-url"| APIGW["API Gateway HTTP API"]
-    APIGW --> PRE["Presign Lambda ARM64"]
-    PRE -->|"2. 60s Pre-signed PUT"| U
-    U -->|"3. Direct Upload"| S3IN["S3 Raw Bucket 30d TTL"]
-    S3IN -->|"4. Object Created"| EB["EventBridge Rule"]
-    EB --> SQS["SQS Main Queue"]
-    SQS -->|"3 Retries Failed"| DLQ["SQS DLQ + CW Alarm"]
-    SQS -->|"5. Batched Max 5"| WRK["Smart Worker Lambda ARM64"]
+flowchart TD
+    subgraph S1["1. SECURE UPLOAD & QUEUE"]
+        U["📄 USER DOCUMENT (PDF / TXT)"] -->|"Requests Link"| API1["🔑 API GATEWAY + PRESIGN LAMBDA (<=10 MB)"]
+        API1 -->|"Direct Upload (60s URL)"| S3IN["🪣 AMAZON S3 RAW BUCKET (30d Auto-Delete)"]
+        S3IN -->|"Object Created"| SQS["📨 EVENTBRIDGE + SQS QUEUE"]
+        SQS -.->|"3 Failures"| DLQ["🚨 SQS DLQ + ALARM"]
+    end
 
-    WRK -->|"6. SHA-256 Cache"| DDB["DynamoDB Single-Table"]
-    WRK -->|"7. Budget Fuse"| DDB
-    WRK -->|"8. PII Scrub + Router"| LLM["Amazon Bedrock + Guardrails"]
-    LLM -->|"9. Strict JSON"| WRK
-    WRK -->|"10a. Meta + Spend"| DDB
-    WRK -->|"10b. Gzip Output"| S3OUT["S3 Output Bucket 90d TTL"]
-    APIGW -->|"11. GET summaries"| GET["GetSummary Lambda"]
-    GET --> DDB
-    GET --> S3OUT
+    subgraph S2["2. FINOPS BRAIN & SAFE AI"]
+        SQS -->|"Controlled Batch"| WRK["⚡ SMART WORKER LAMBDA (ARM64)"]
+        WRK -.->|"Duplicate File"| CACHE["💎 HASH CACHE HIT ($0 AI Cost)"]
+        WRK -.->|"Daily Cap Reached"| FUSE["🛑 BUDGET FUSE PAUSE"]
+        WRK -->|"New File: PII Scrub + Router"| AI["🛡️ AMAZON BEDROCK + GUARDRAILS"]
+    end
+
+    subgraph S3["3. SPLIT STORAGE & RESULT"]
+        AI -->|"Short Summary + Spend"| DDB["🗄️ AMAZON DYNAMODB (Single-Table + TTL)"]
+        AI -->|"Compressed Full Text"| S3OUT["🗜️ AMAZON S3 OUTPUT (Gzip 90d)"]
+        DDB -->|"GET /summaries"| API2["🌐 API GATEWAY + SUMMARY LAMBDA"]
+        API2 --> RES["✅ USER RECEIVES SUMMARY"]
+    end
 ```
-
 ---
 
 ## Engineering Trade-Offs
